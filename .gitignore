@@ -3,3 +3,13 @@ node_modules/
 .venv/
 __pycache__/
 .next/
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite*-*
+*.py[cod]
+*.pt
+plant_disease_classes.json

@@ -1,26 +1,74 @@
-# Hemşehrim — Çiftçinin Tarım Danışmanı
+# Hemşehrim
 
-**Hemşehrim**, çiftçilerin sürdürülebilir, güvenli ve veri odaklı tarım yapabilmesi için geliştirilmiş yapay zeka destekli bir tarımsal karar destek web platformudur. **Turkcell Yarının Teknoloji Liderleri** yarışması kapsamında geliştirilmiştir.
+Hemşehrim, küçük ve orta ölçekli üreticilerin sulama, ilaçlama ve hasat planlamasına yardımcı olmak üzere geliştirilen bir web prototipidir. Turkcell Yarının Teknoloji Liderleri yarışması kapsamında geliştirilmiştir.
 
-## Öne Çıkan Modüller ve Özellikler
+## Yerel kurulum
 
-* **Ana Sayfa ve Günlük Kontroller:** Bölge seçimi (Kütahya, Burdur, Bucak, Kastamonu, Manisa, Trabzon vb.) ile anlık don, ilaçlama, sulama ve ÇKS başvuru durumu uyarıları; adım adım interaktif başlangıç rehberi.
-* **Hava Durumu:** Sıcaklık, nem, rüzgar hızı ve yönü verileriyle birlikte 7 günlük hava tahmini grafiği ve don riski bildirimleri.
-* **Hastalık Tespiti (4 Adımlı Sihirbaz):**
-  1. **Konum:** Bölge, ürün ve toplam arazi (dekar) seçimi.
-  2. **Teşhis:** Yaprak fotoğrafı yükleme ve belirti işaretleme ile yapay zeka destekli biyotik/abiyotik hastalık analizi.
-  3. **İlaç ve Dozaj:** İlaç kutusu etiketinden yapay zeka ile otomatik veri okuma (ilaç adı, 100 L suya doz, bekleme süresi), güvenlik onayı kontrolü ve **10×10 (100 kare) hastalıklı parsel ızgarası** üzerinde hedefli karışım hesabı.
-  4. **Karne:** Uygulama özeti, bekleme süresi ve güvenli hasat tarihini içeren **QR kodlu Güvenli Üretim ve Kalıntı Karnesi**.
-* **İlaçlama Zamanlaması:** Rüzgar hızı/yönü, nem ve sıcaklık eşiklerine göre önümüzdeki 36 saatlik uygun ilaçlama zaman çizelgesi.
-* **Sulama Hesaplayıcı:** FAO yöntemiyle ürün bazlı (buğday, arpa, pancar, patates, Antep fıstığı, fındık, Bucak salebi, çay, meyve bahçesi) 7 günlük su ihtiyacı ve beklenen yağış karşılaştırması.
-* **Toprak ve Ekim Takvimi:** Uydu/model tabanlı toprak verileri (pH, kil, tuzluluk) ile seçilen şehir ve tarihe göre ürün uygunluk analizi ve yıllık ekim-dikim takvimi.
-* **Hasat Günü Hesaplayıcı:** Son ilaçlama tarihi ve bekleme süresine göre en erken güvenli hasat günü hesabı.
-* **Takip Tablosu ve Raporlama:** Hastalık/kalıntı kayıtları, AB 2030 kalıntı uyum oranı, önlenen gereksiz pestisit, QR doğrulama ve arıcı ağı etkileşimi göstergeleri.
-* **AI Asistan:** Sulama, don, ilaçlama ve bölgesel ürün seçimi sorularını yanıtlayan sohbet tabanlı yapay zeka asistanı.
-* **Yardım ve Resmi Kaynaklar:** BKU, SUET, TARSİM, Tohum Çeşit Listesi, TÜİK, Open-Meteo, SoilGrids, FAO CROPWAT, Copernicus Uydu ve PlantVillage entegrasyon bağlantıları.
-* **Erişilebilirlik:** Her yaştan çiftçinin rahat kullanabilmesi için **Sesli Oku** ve **Yazıyı Büyüt** özellikleri.
+Python 3 ve Git kurulu bir bilgisayarda PowerShell ile aşağıdaki komutları çalıştırın. ZIP indirdiyseniz arşivi çıkarın, proje klasöründe PowerShell açın ve üçüncü komuttan başlayın.
 
-## Kullanılan Teknolojiler ve Veri Kaynakları
-* **Frontend:** TypeScript, Next.js
-* **Backend:** Python, FastAPI
-* **Veri ve Referans Kaynakları:** Open-Meteo, SoilGrids, FAO CROPWAT, Copernicus Uydu, PlantVillage
+```powershell
+git clone https://github.com/suudeniz345678/HemSehrim.git
+cd HemSehrim
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe "TarlaVizyon_AI_TEK_KOD (2).py"
+```
+
+macOS ve Linux üzerinde sanal ortamı `python3 -m venv .venv` ile oluşturun. Son iki komutta Python yolu olarak `.venv/bin/python` kullanın.
+
+Tarayıcı otomatik açılmazsa terminalde yazan adresi ziyaret edin. Sunucu 127.0.0.1 üzerinde 8000–8019 aralığındaki ilk uygun portu kullanır. Durdurmak için Ctrl+C tuşlarına basın. Ana sayfa için API anahtarı veya üçüncü taraf Python paketi gerekmez. Canlı veriler için internet bağlantısı gerekir.
+
+## İlk kullanım
+
+Konum ve ürün seçerek günlük kontrolleri inceleyin. Tarla ve sensör takibi için yerel hesap oluşturup tarla ekleyin. Donanım olmadan sensör simülasyonunu deneyebilirsiniz. Simülasyon verileri gerçek saha ölçümü değildir.
+
+## Mimari ve veri akışı
+
+```mermaid
+flowchart LR
+    A["HTML, CSS ve JavaScript"] <-->|HTTP ve JSON| B["Python HTTP sunucusu"]
+    B <--> C[(SQLite)]
+    B <--> D["Hava, toprak ve uydu servisleri"]
+    B <--> E["Görsel analiz servisleri"]
+    F["Simülasyon veya MQTT"] --> B
+```
+
+Sunucu Python standart kütüphanesindeki ThreadingHTTPServer ve BaseHTTPRequestHandler sınıflarını kullanır. Arayüz ve sunucu kodu aynı Python dosyasındadır.
+
+| İşlev | Yöntem ve kapsam |
+| --- | --- |
+| Sulama ve hava riskleri | Open-Meteo, NASA POWER, ürün katsayıları ve yağış verileri |
+| Toprak ve bitki gelişimi | SoilGrids, Sentinel-2 ve NDVI sorguları. Canlı uydu bağlantısı ayrıca doğrulanmalıdır. |
+| Rekolte | Su dengesi ve varsa NDVI ile yaklaşık tahmin. Saha doğrulaması gerektirir. |
+| Yaprak ve etiket analizi | Gemini veya Groq ile ön değerlendirme. Görseller yapılandırılan dış servise gönderilebilir. |
+| Alan hesabı | Kullanıcı 100 karelik temsili şemada alan seçer. Otomatik hastalık haritalaması yapılmaz. |
+| Hasat ve kayıt | Etiketteki bekleme süresine göre tarih hesabı ve QR ile kayıt takibi. Kalıntı analizi veya uygunluk belgesi sağlamaz. |
+| Erişilebilirlik | Kademeli yazı büyütme ve desteklenen tarayıcılarda sesli okuma |
+
+## İsteğe bağlı yapılandırma
+
+PowerShell'de ilk kurulumda `Copy-Item .env.example .env` komutunu çalıştırın. Mevcut bir .env dosyanız varsa doğrudan onu düzenleyin. Değişiklikten sonra sunucuyu yeniden başlatın.
+
+- Görsel analiz için GEMINI_API_KEY veya GROQ_API_KEY ayarlayın. AI_SIRA sağlayıcıların deneme sırasını belirler.
+- Copernicus için CDSE_CLIENT_ID ve CDSE_CLIENT_SECRET alanlarını doldurun.
+- MQTT_HOST yalnızca gerçek bir MQTT sunucusu kullanılacaksa ayarlanmalıdır.
+
+Aşağıdaki paketlerden yalnızca kullanacağınız özellik için gerekenleri sanal ortamda `python -m pip install paket_adı` ile kurun. Bu komutta sanal ortamın Python yolunu kullanın.
+
+| Özellik | Paketler |
+| --- | --- |
+| MQTT bağlantısı | paho-mqtt |
+| Excel veri aktarımı | openpyxl |
+| Google Earth Engine | earthengine-api |
+| Yerel OCR | paddleocr, paddlepaddle, Pillow |
+| Yerel model eğitimi | torch, torchvision, Pillow |
+
+## Yerel model ve testler
+
+`train.py`, sınıf klasörlerine ayrılmış görüntülerle MobileNetV2 eğitimi için ayrı bir betiktir. Veri seti ve eğitilmiş model depoya dahil değildir. Betik çalıştırıldığında plant_disease_model.pt ve plant_disease_classes.json dosyalarını üretir. Web arayüzündeki servis tabanlı ön değerlendirme için bu eğitim gerekli değildir.
+
+`hesapakisi.py` sabit geliştirme ortamı yolları içeren bir hesap testi betiğidir. Uygulamanın giriş noktası değildir.
+
+## Yerel veriler
+
+Uygulama ilk çalıştırmada tarla.db dosyasını oluşturur. Alternatif konum için TARLA_DB değişkeni kullanılabilir. Kişisel verileri, servis anahtarlarını ve veritabanını depoya eklemeyin. ÇKS hazırlık föyü aynı cihazın tarayıcı depolamasında tutulur. Paylaşılan cihazlarda işlem sonrası föyü temizleyin.

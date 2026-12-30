@@ -1,0 +1,2 @@
+# Yerel web sunucusu ve SQLite için Python standart kütüphanesi yeterlidir.
+# İsteğe bağlı paketler için README.md dosyasına bakın.
