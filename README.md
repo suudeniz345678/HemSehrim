@@ -71,4 +71,10 @@ Aşağıdaki paketlerden yalnızca kullanacağınız özellik için gerekenleri 
 
 ## Yerel veriler
 
-Uygulama ilk çalıştırmada tarla.db dosyasını oluşturur. Alternatif konum için TARLA_DB değişkeni kullanılabilir. Kişisel verileri, servis anahtarlarını ve veritabanını depoya eklemeyin. ÇKS hazırlık föyü aynı cihazın tarayıcı depolamasında tutulur. Paylaşılan cihazlarda işlem sonrası föyü temizleyin.
+Uygulama ilk çalıştırmada tarla.db dosyasını oluşturur. Alternatif konum için TARLA_DB değişkeni kullanılabilir. Kişisel verileri, servis anahtarlarını ve veritabanını depoya eklemeyin. ÇKS hazırlık föyü geçici olarak tarayıcı sekmesinde tutulur. Paylaşılan cihazlarda işlem sonrası föyü temizleyin ve çıkış yapın.
+
+## Hesaplar ve deneme verileri
+
+Genel özellikleri misafir olarak inceleyebilirsiniz. Takip tablosu ve CSV raporları oturum açan hesaba özeldir. Yeni hesaplar için 15–128 karakterlik bir parola seçin. Yerel sürümde yalnızca örnek veriler kullanın. Kayıt ekranındaki üç bilgilendirme metni taslaktır.
+
+Oturumlar 30 dakika hareketsizlikte veya en geç 12 saat sonunda sona erer. Bu sürüme ilk geçişte eski oturumlar kapatılır. Sahibi bilinmeyen eski ortak kayıtlar korunur ancak kişisel tablolarda gösterilmez. Güncellemeden önce uygulamayı durdurup yerel veritabanınızı yedekleyin.

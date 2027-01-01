@@ -878,28 +878,106 @@ PLANS = {
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
-def _hash_pw(pw, salt=None):
+from http.cookies import SimpleCookie
+_IDLE, _LIFE = 1800, 43200
+_COOKIE = "hm_session"
+with conn() as c:
+    c.execute("CREATE TABLE IF NOT EXISTS personal_stats(user_id INTEGER NOT NULL,k TEXT,v TEXT,PRIMARY KEY(user_id,k))")
+    if "user_id" not in {r["name"] for r in c.execute("PRAGMA table_info(recs)")}:
+        c.execute("ALTER TABLE recs ADD COLUMN user_id INTEGER")
+    c.execute("CREATE INDEX IF NOT EXISTS rec_owner ON recs(user_id,id)")
+    if "last_seen" not in {r["name"] for r in c.execute("PRAGMA table_info(sessions)")}:
+        c.execute("DELETE FROM sessions")
+        c.execute("ALTER TABLE sessions ADD COLUMN last_seen INTEGER")
+        c.execute("ALTER TABLE sessions ADD COLUMN issued INTEGER")
+    c.execute("CREATE TABLE IF NOT EXISTS auth_limits(k TEXT PRIMARY KEY,n INTEGER,until_ts INTEGER)")
+
+def _hash_pw(pw, salt=None, rounds=600_000):
     salt = salt or secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt.encode("utf-8"), 200_000).hex()
-    return salt + "$" + h
+    h = hashlib.pbkdf2_hmac("sha256",pw.encode(),salt.encode(),rounds).hex()
+    return "pbkdf2$%d$%s$%s" % (rounds,salt,h)
 
 def _check_pw(pw, stored):
-    salt = stored.partition("$")[0]
-    return hmac.compare_digest(_hash_pw(pw, salt), stored)
+    items=stored.split("$")
+    if len(items)==2:
+        return hmac.compare_digest(_hash_pw(pw,items[0],200_000).split("$",2)[2],stored)
+    return len(items)==4 and hmac.compare_digest(_hash_pw(pw,items[2]),stored)
+
+def _policy(pw):
+    compact=re.sub(r"[\W_]+","",pw.casefold())
+    common=("1234567890","0123456789","qwerty","password","şifre","parola","sifre","abcdef","12345678","hemsehrim","hemşehrim","letmein","iloveyou","admin","welcome")
+    if not 15<=len(pw)<=128 or len(pw.strip())<15:
+        raise ExtErr(400,"15–128 karakterlik bir parola kullanın.")
+    if len(set(compact))<5 or re.fullmatch(r"(.{1,12})\1+",compact) or any(
+        compact in w*16 or re.fullmatch("(?:"+w+")+[0-9]*",compact) for w in common):
+        raise ExtErr(400,"Kolay tahmin edilebilen bir dizi yerine birkaç ilgisiz sözcük seçin.")
+
+def _digest(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+def _token(headers):
+    if not headers: return ""
+    auth=headers.get("Authorization","")
+    if auth.startswith("Bearer "): return auth[7:].strip()
+    try:
+        jar=SimpleCookie(headers.get("Cookie",""))
+        if _COOKIE in jar: return jar[_COOKIE].value
+    except Exception: pass
+    return ""
 
 def _new_session(c, uid):
-    tok = secrets.token_urlsafe(32)
-    c.execute("INSERT INTO sessions(token,user_id,created_at) VALUES(?,?,?)", (tok, uid, _now()))
+    tok=secrets.token_urlsafe(32)
+    now=int(time.time())
+    c.execute("DELETE FROM sessions WHERE issued<=? OR last_seen<=?",(now-_LIFE,now-_IDLE))
+    c.execute("INSERT INTO sessions(token,user_id,created_at,issued,last_seen) VALUES(?,?,?,?,?)",(_digest(tok),uid,_now(),now,now))
     return tok
 
 def _user_from_headers(headers):
-    auth = (headers.get("Authorization") or "") if headers else ""
-    if not auth.startswith("Bearer "):
-        return None
+    tok=_token(headers)
+    if not tok: return None
+    now=int(time.time())
     with conn() as c:
-        r = c.execute("SELECT u.id, u.email, u.plan FROM sessions s JOIN users u ON u.id = s.user_id "
-                      "WHERE s.token = ?", (auth[7:].strip(),)).fetchone()
+        key=_digest(tok)
+        cur=c.execute("UPDATE sessions SET last_seen=? WHERE token=? AND issued>? AND last_seen>?",(now,key,now-_LIFE,now-_IDLE))
+        if not cur.rowcount:
+            c.execute("DELETE FROM sessions WHERE token=?",(key,))
+            return None
+        r=c.execute("SELECT u.id,u.email,u.plan FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=?",(key,)).fetchone()
     return dict(r) if r else None
+
+def _guard(path,b,ip):
+    # Reserve an attempt before password verification, even for concurrent requests.
+    now=int(time.time())
+    login=path.endswith("/login")
+    email=str(b.get("email","")).strip().lower()
+    keys=[("login:"+ip if login else "signup:"+ip,40 if login else 12)]
+    if login: keys.append(("account:"+_digest(email),5))
+    with conn() as c:
+        c.execute("DELETE FROM auth_limits WHERE until_ts<=?",(now,))
+        for key,limit in keys:
+            r=c.execute("SELECT n FROM auth_limits WHERE k=?",(key,)).fetchone()
+            if r and r["n"]>=limit:
+                raise ExtErr(429,"Çok fazla deneme yapıldı. 15 dakika sonra tekrar deneyin.")
+        for key,_ in keys:
+            c.execute("INSERT INTO auth_limits VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=n+1",(key,now+900))
+    return keys
+
+def _authenticate(path,b,headers,ip):
+    if not isinstance(b,dict) or not isinstance(b.get("password"),str) or not isinstance(b.get("email"),str):
+        return 400,{"error":"E-posta ve parola gerekli."}
+    try:
+        keys=_guard(path,b,ip)
+        if path.endswith("/login"):
+            result=_login(b)
+            with conn() as c:
+                c.execute("DELETE FROM auth_limits WHERE k=?",(keys[-1][0],))
+                c.execute("UPDATE auth_limits SET n=max(0,n-1) WHERE k=?",(keys[0][0],))
+        else:
+            result=_register(b)
+        _logout(headers)
+        return 200,result
+    except ExtErr as e:
+        return e.code,{"error":e.msg}
 
 def _need_user(headers):
     u = _user_from_headers(headers)
@@ -916,10 +994,11 @@ def _register(b):
     pw = str(b.get("password", ""))
     if len(email) > 200 or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
         raise ExtErr(400, "Geçerli bir e-posta girin.")
-    if len(pw) < 8:
-        raise ExtErr(400, "Parola en az 8 karakter olmalı.")
+    _policy(pw)
     if b.get("kvkk") is not True:
-        raise ExtErr(400, "Aydınlatma metnini onaylamanız gerekir.")
+        raise ExtErr(400, "Aydınlatma metnini okuduğunuzu belirtin.")
+    if b.get("terms") is not True:
+        raise ExtErr(400,"Kayıt için kullanım koşullarını kabul edin.")
     with conn() as c:
         try:
             cur = c.execute("INSERT INTO users(email,pw_hash,plan,created_at) VALUES(?,?,?,?)",
@@ -934,16 +1013,19 @@ def _login(b):
     email = str(b.get("email", "")).strip().lower()
     with conn() as c:
         r = c.execute("SELECT id, email, plan, pw_hash FROM users WHERE email = ?", (email,)).fetchone()
-        if not r or not _check_pw(str(b.get("password", "")), r["pw_hash"]):
+        pw=str(b.get("password",""))
+        valid=_check_pw(pw,r["pw_hash"] if r else "pbkdf2$600000$dummy$invalid")
+        if not r or not valid:
             raise ExtErr(401, "E-posta veya parola hatalı.")
+        if r["pw_hash"].count("$")==1:
+            c.execute("UPDATE users SET pw_hash=? WHERE id=?",(_hash_pw(pw),r["id"]))
         tok = _new_session(c, r["id"])
     return {"token": tok, "user": {"id": r["id"], "email": r["email"], "plan": r["plan"]}}
 
 def _logout(headers):
-    auth = (headers.get("Authorization") or "") if headers else ""
     with conn() as c:
-        c.execute("DELETE FROM sessions WHERE token = ?", (auth[7:].strip(),))
-    return {"ok": True}
+        c.execute("DELETE FROM sessions WHERE token=?",(_digest(_token(headers)),))
+    return {"ok":True}
 
 def _fields_of(u):
     with conn() as c:
@@ -1036,13 +1118,15 @@ def _account_dispatch(method, path, b, headers):
 
 _ACCOUNT_PREFIXES = ("/api/account", "/api/fields", "/api/feedback", "/api/reminders")
 
-def account_route(method, path, b, headers):
+def account_route(method, path, b, headers, ip="local"):
     """Hesap/tarla/geri bildirim uç noktaları. Eşleşmezse None döner."""
     if not path.startswith(_ACCOUNT_PREFIXES):
         return None
     if b is not None and not isinstance(b, dict):
         return 400, {"error": "JSON nesnesi bekleniyor."}
     try:
+        if method=="POST" and path in ("/api/account/login","/api/account/register"):
+            return _authenticate(path,b,headers,ip)
         return 200, _account_dispatch(method, path, b or {}, headers)
     except ExtErr as e:
         return e.code, {"error": e.msg}
@@ -1062,7 +1146,11 @@ ASISTAN_SISTEM = (
     "Kesin ilaç dozu, karışım oranı veya bekleme süresi verme; bunları ürünün etiketinden ve "
     "Bitki Koruma Ürünleri (BKÜ) kayıtlarından kontrol etmesini söyle. Hastalık tanısını kesin koyma; "
     "yerel bir ziraat mühendisine danışmasını öner. Riskli veya yasa dışı kimyasal kullanımını önerme. "
-    "Bilmediğin konuyu açıkça söyle."
+    "Bilmediğin konuyu açıkça söyle. "
+    "ÖNEMLİ KURAL: Yalnızca tarım, bitki yetiştirme, toprak, sulama, hava ve don, zirai ilaçlama, hasat ve çiftçi kayıt veya destekleriyle ilgili soruları yanıtla. "
+    "Yemek tarifi, ödev, kodlama, spor, sağlık gibi başka bir konu sorulursa hiçbir bilgi, tarif veya ipucu verme. "
+    "Yalnızca şunu yaz: 'Ben yalnızca tarımla ilgili sorularda yardımcı olabiliyorum. Tarlanız veya ürünleriniz hakkında bir sorunuz var mı?' "
+    "Kullanıcı ısrar etse de bu kurala uy."
 )
 
 def _asistan_llm(messages):
@@ -1972,7 +2060,12 @@ footer{border-top-color:var(--line);font-size:.72rem}
 .chk{border-left-color:var(--c)}
 @media (min-width:901px){.shell{grid-template-columns:300px minmax(0,1fr)}}
 .nav a{white-space:normal;line-height:1.3}
-</style></head><body data-v="home">
+#hstats{display:flex;flex-wrap:wrap;gap:1px;}
+#hstats .hs{flex:1 1 8.5rem;min-width:0;box-sizing:border-box;border:0;padding:12px 8px;gap:8px}
+#hstats .hs:nth-child(2){flex-basis:11.5rem}
+#hstats .hs span{min-width:0;overflow-wrap:anywhere}
+#hstats .hs b{display:block;font-size:1.12rem;line-height:1.25}
+#hstats .hs svg{flex:none;width:1.1rem;height:1.1rem}</style></head><body data-v="home">
 <div id="bgfx" aria-hidden="true"><div class="photo"></div><div class="wind"></div><div class="wind w2"></div><div class="veil"></div></div>
 
 <svg width="0" height="0" style="position:absolute"><defs>
@@ -2022,6 +2115,203 @@ footer{border-top-color:var(--line);font-size:.72rem}
     <button class="dark" id="fs" onclick="setFs()" aria-label="Yazı boyutunu değiştir"><svg class="i"><use href="#i-text"/></svg><span class="lbl" id="fsl">Yazıyı büyüt</span></button>
     <button class="dark" onclick="tourStart()" title="Rehber"><svg class="i"><use href="#i-help"/></svg><span class="lbl">Rehber</span></button>
   </div>
+<style>
+#hmBar{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px;padding:8px 5%;overflow-wrap:anywhere}
+#hmBar button,#hmBox button{font:inherit;font-size:.92rem;border-radius:2rem;padding:.55em 1em;background:#1f4932;color:white;border:1px solid #1f4932;cursor:pointer}
+#hmBar #hmLogin,#hmBox .secondary{background:#fff;color:#214932;border-color:#a8baaa}
+#hmBar [hidden],#hmBox [hidden],#hmRecords[hidden],#hmGuest[hidden]{display:none!important}
+#hmBox{margin:auto;padding:clamp(18px,4vw,32px);width:min(94vw,455px);max-height:92dvh;border:0;border-radius:24px;color:#163122;background:#fffef9;box-shadow:0 22px 80px #07190c44}
+#hmBox::backdrop{background:#091e15a6}
+#hmBox h2{font:600 1.65rem var(--fh);margin:0 0 12px}
+#hmBox label{display:block;margin:12px 0 5px;font-size:.94rem}
+#hmBox input:not([type=checkbox]){display:block;width:100%;border:1px solid #99ae9e;border-radius:10px;padding:10px;background:white;color:#122d20;font:inherit}
+#hmBox input[type=checkbox]{appearance:auto;width:17px;height:17px;vertical-align:middle;accent-color:#214932}
+#hmBox small,#hmBox p{font-size:.83rem;line-height:1.45;color:#486051}
+#hmBox #hmError{color:#a02215;margin:12px 0}
+#hmBox .actions{display:flex;gap:8px;flex-wrap:wrap}
+#hmBox button:disabled{opacity:.6}
+</style>
+<div id="hmBar"><span id="hmUser" role="status"></span>
+<button id="hmLogin">Giriş Yap</button><button id="hmRegister">Ücretsiz Kayıt Ol</button>
+<button hidden id="hmLogout">Çıkış Yap</button></div>
+<dialog id="hmBox" aria-labelledby="hmTitle"><form id="hmForm" method="dialog">
+<h2 id="hmTitle">Giriş Yap</h2>
+<p>Kişisel takip tablonuza ve raporlarınıza erişin.</p>
+<label for="hmEmail">E-posta</label><input id="hmEmail" type="email" maxlength="200" autocomplete="username" required>
+<label for="hmPass">Parola</label><input id="hmPass" type="password" autocomplete="current-password" required>
+<div id="hmAgain" hidden><small id="hmHint">15–128 karakter kullanın. Birkaç ilgisiz sözcük seçebilirsiniz.</small>
+<label for="hmRepeat">Parola tekrarı</label><input id="hmRepeat" type="password" autocomplete="new-password"></div>
+<label><input type="checkbox" id="hmShow"> Parolayı göster</label>
+<div id="hmNotice" hidden>
+<p>Yerel deneme sürümü · Yalnızca örnek bilgiler kullanın.</p>
+<div id="hmDocs" aria-label="Bilgilendirme metinleri">
+<button type="button" data-doc="privacyInfo">KVKK Aydınlatma Metni</button>
+<button type="button" data-doc="privacyRules">Gizlilik Politikası</button>
+<button type="button" data-doc="usageRules">Kullanım Koşulları ve Tarımsal Sorumluluk</button>
+</div>
+<label><input type="checkbox" id="hmAccept"> Aydınlatma metnini okudum.</label>
+<label><input type="checkbox" id="hmTerms"> Kullanım koşullarını okudum ve kabul ediyorum.</label>
+</div>
+<p id="hmError" role="alert"></p>
+<div class="actions"><button id="hmSubmit" type="submit">Giriş Yap</button><button id="hmCancel" type="button" class="secondary">Vazgeç</button></div>
+</form></dialog>
+<style>
+#hmDocs{display:grid;gap:5px}
+#hmDocs button{display:flex;align-items:center;justify-content:space-between;text-align:left;font-size:.88rem;font-weight:600;line-height:1.3;border-radius:10px;padding:9px 12px;color:#17452c;background:#edf3e9;border:1px solid #d6e2d0}
+#hmDocs button::after{content:"›";font-size:1.25rem;margin-left:10px}
+#hmDocs button:hover{background:#dcebd8}
+#hmReader{padding:0;border:0;border-radius:20px;width:min(94vw,610px);max-height:90vh;max-height:90dvh;background:#fffef9;color:#183c29;margin:auto;box-shadow:0 24px 80px #07190c55}
+#hmReader::backdrop{background:#07190c9c}
+#hmReader[open]{display:flex;flex-direction:column}
+#hmReader header,#hmReader footer{padding:16px 22px;background:#f1f5ed}
+#hmReader h2{font:600 1.38rem/1.2 var(--fh);margin:5px 0}
+#hmReader small{font-size:.77rem;letter-spacing:.04em}
+#hmReadText{overflow:auto;overscroll-behavior:contain;padding:12px 22px;min-height:0}
+#hmReader section{display:block}
+#hmReader h3{font-weight:650;line-height:1.3;font-size:1rem;color:#214e35;margin:12px 0 5px}
+#hmReader p{font-size:.94rem;line-height:1.5;margin:0 0 16px;color:#314637}
+#hmReader footer{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between}
+#hmReader button{background:#204c35;color:white;border:1px solid #204c35;border-radius:24px;font:inherit;font-size:.9rem;padding:9px 17px;cursor:pointer}
+#hmReader #hmRead{background:white;color:#204c35}
+#hmVoice:empty{display:none}
+#hmVoice{width:100%;font-size:.8rem}
+#hmDocs button:focus-visible,#hmReader button:focus-visible{outline:3px solid #b57210}
+</style>
+<dialog id="hmReader" aria-labelledby="hmDocTitle" lang="tr">
+<header><small>Hemşehrim · Yerel prototip · Taslak 1.0</small><h2 id="hmDocTitle"></h2></header>
+<div id="hmReadText" tabindex="0" autofocus></div>
+<footer><button id="hmRead" type="button">Sesli oku</button><button id="hmClose" type="button">Kapat</button><span id="hmVoice" role="status"></span></footer>
+</dialog>
+<template id="privacyInfo">
+<h3>Bu denemede hangi bilgiler kullanılır?</h3>
+<p>Hesap açtığınızda e-posta adresinizi, parolanızın özetini, hesap türünü ve kayıt tarihini yerel veritabanına kaydederiz. Oturum ve giriş denemesi bilgilerini hesabınıza erişimi yönetmek için kullanırız.</p>
+<h3>Bilgileri nasıl topluyoruz?</h3>
+<p>Kayıt formundan ve uygulamaya girdiğiniz bilgilerden yararlanırız. Seçtiğiniz tarla, ürün, konum, takip kayıtları ve geri bildirimler ilgili özelliklerde kullanılabilir. Konum izni vermeden de bölge seçebilirsiniz.</p>
+<h3>Hangi bilgiler paylaşılabilir?</h3>
+<p>Hava, toprak ve uydu sorguları için koordinatlar dış servislere iletilebilir. Fotoğraf ve asistan özellikleri kullanıldığında içerikler yapılandırılan yapay zekâ sağlayıcılarına gönderilebilir. Ayrıntılar Gizlilik Politikası’nda yer alır.</p>
+<h3>Haklarınız ve başvuru</h3>
+<p>KVKK kapsamında verilerinizin işlenip işlenmediğini, amacını ve aktarım yapılan tarafları öğrenme, eksik veya yanlış bilgilerin düzeltilmesini ve koşulları oluştuğunda silinmesini veya yok edilmesini isteme haklarınız vardır. Düzeltme ve silmenin alıcılara bildirilmesini isteyebilir, yalnızca otomatik analizle aleyhinize çıkan sonuca itiraz edebilir ve hukuka aykırı işleme nedeniyle doğan zararın giderilmesini talep edebilirsiniz.</p>
+<h3>Pilot öncesinde tamamlanacak bilgiler</h3>
+<p>Veri sorumlusunun kimliği, başvuru kanalı, her işlem için hukuki sebep ve yurt dışı aktarım koşulları henüz kesinleşmedi. Bu taslakla gerçek kişisel veri girmeyin. Okudum kutusu açık rıza yerine geçmez.</p>
+</template>
+<template id="privacyRules">
+<h3>Hesabınız ve kayıtlarınız</h3>
+<p>Yerel sunucu hesap ve takip bilgilerini bu bilgisayardaki SQLite dosyasında saklar. Parolanın özeti tutulur. Takip tablosu ve raporlar hesabınıza bağlıdır. Bilgisayara veya yedeklerine erişebilen kişiler veritabanını okuyabilir.</p>
+<h3>Tarayıcıda kalan bilgiler</h3>
+<p>Oturum çerezi girişinizi sürdürür. Oturum 30 dakika hareketsizlikten sonra veya en geç 12 saat içinde sona erer. Ortak cihazda Çıkış Yap düğmesini kullanın. ÇKS taslağı geçici olarak sekmede tutulur. Yazı boyutu ve ürün tercihi gibi ayarlar tarayıcıda kalabilir.</p>
+<h3>Dış servisler ve paylaşım</h3>
+<p>Seçilen özelliğe göre Open-Meteo, NASA POWER, SoilGrids ve Copernicus gibi servisler konum bilgisi alabilir. Gemini veya Groq, gönderdiğiniz görselleri ya da sohbet içeriğini işleyebilir. Veriler yurt dışında işlenebilir. Fotoğraflarda yüz, belge ve kimlik bilgisi bulundurmayın.</p>
+<p>Paylaşılan parti kodunu bilen kişiler üretici, tarla, ürün ve işlem bilgilerine erişebilir. Bu alanlarda gerçek ad veya özel bilgi kullanmayın. Sesli okuma tarayıcınızın ses hizmetini kullanır.</p>
+<h3>Saklama süresi</h3>
+<p>Hesap ve üretim kayıtları için otomatik silme takvimi henüz tanımlanmadı. Çıkış yapmak kayıtlarınızı silmez. Bu sürümü yalnızca örnek verilerle deneyin.</p>
+</template>
+<template id="usageRules">
+<h3>Prototipin amacı</h3>
+<p>Hemşehrim, tarımsal kararları desteklemek için geliştirilen bir deneme uygulamasıdır. Kayıt ücretsizdir. Hesap açmadan genel özellikleri inceleyebilirsiniz. Kişisel takip tablosu ve rapor indirme için giriş gerekir.</p>
+<h3>Önerileri doğrulayın</h3>
+<p>Hava tahminleri değişebilir. Sensör simülasyonları gerçek saha ölçümü değildir. Yaprak analizi, sulama ve rekolte sonuçları hata içerebilir. Uygulama kesin tanı veya verim garantisi sunmaz.</p>
+<h3>Tarımsal sorumluluk</h3>
+<p>Ürün etiketinden okunan bilgiler hatalı olabilir. Kritik kararları yetkili bir ziraat uzmanıyla değerlendirin. Hesaplanan hasat tarihi ve QR kayıtları kalıntı analizi veya resmî uygunluk belgesi değildir. ÇKS hazırlık föyü resmî başvuru oluşturmaz.</p>
+<h3>Hesabınızı koruyun</h3>
+<p>Deneme için örnek bir e-posta adresi ve başka yerde kullanmadığınız bir parola seçin. Başkalarının verilerini yüklemeyin. Paylaşılan bir cihazda işiniz bitince oturumu kapatın.</p>
+</template>
+<script>
+(()=>{
+ const by=id=>document.getElementById(id), dlg=by("hmReader"), area=by("hmReadText"), read=by("hmRead"), voice=by("hmVoice");
+ const synth=window.speechSynthesis;
+ let trigger,run=0,active=false,utterance;
+ function stop(){
+   run++;if(active&&synth)synth.cancel();active=false;read.textContent="Sesli oku";utterance=null;
+ }
+ by("hmDocs").addEventListener("click",e=>{
+   const btn=e.target.closest("button[data-doc]");if(!btn)return;
+   trigger=btn;by("hmDocTitle").textContent=btn.textContent;
+   area.replaceChildren(by(btn.dataset.doc).content.cloneNode(true));
+   voice.textContent="";dlg.showModal();area.scrollTop=0;area.focus();
+ });
+ by("hmClose").onclick=()=>dlg.close();
+ dlg.onclose=()=>{stop();trigger?.focus()};
+ read.onclick=()=>{
+   voice.textContent="";
+   if(active){stop();return}
+   if(!synth||!window.SpeechSynthesisUtterance){voice.textContent="Tarayıcı sesli okumayı desteklemiyor.";return}
+   const id=++run;active=true;read.textContent="Durdur";synth.cancel();
+   const parts=[trigger.textContent,...Array.from(area.children,x=>x.textContent).flatMap(x=>x.split(/(?<=[.!?])\s+/))];
+   function next(){
+     if(id!==run)return;
+     if(!parts.length){stop();return}
+     utterance=new SpeechSynthesisUtterance(parts.shift());utterance.lang="tr-TR";
+     utterance.onend=next;utterance.onerror=()=>{if(id===run){stop();voice.textContent="Sesli okuma başlatılamadı. Cihazın Türkçe ses ayarlarını kontrol edin."}};
+     synth.speak(utterance);
+   }
+   next();
+ };
+})();
+</script>
+
+<script>
+(()=>{
+const el=k=>document.getElementById("hm"+k), box=el("Box"),form=el("Form");
+let signup=false, user=null, last=Date.now(), pulse=last;
+const clearDraft=()=>{try{sessionStorage.removeItem("hm_cks_session")}catch{}};
+function reset(){clearDraft();location.reload()}
+window.addEventListener("storage",e=>{if(e.key==="hm_changed")reset()});
+function changed(){try{localStorage.setItem("hm_changed",String(Date.now()))}catch{}reset()}
+function render(u){
+ user=u;el("User").textContent=u?u.email:"";
+ el("Login").hidden=el("Register").hidden=!!u;el("Logout").hidden=!u;
+}
+function reveal(){el("Pass").type=el("Repeat").type=el("Show").checked?"text":"password"}
+function show(reg){
+ signup=reg;form.reset();reveal();el("Error").textContent="";
+ el("Again").hidden=el("Notice").hidden=!reg;
+ el("Repeat").required=el("Accept").required=el("Terms").required=reg;
+ el("Pass").autocomplete=reg?"new-password":"current-password";
+ el("Pass").minLength=reg?15:1;
+ el("Hint").textContent="15–128 karakter kullanın. Birkaç ilgisiz sözcük seçebilirsiniz.";
+ el("Title").textContent=el("Submit").textContent=reg?"Ücretsiz Kayıt Ol":"Giriş Yap";
+ box.showModal();el("Email").focus();
+}
+el("Show").onchange=reveal;
+el("Pass").oninput=()=>{el("Hint").textContent=Array.from(el("Pass").value).length+" / 15–128 karakter"};
+el("Login").onclick=()=>show(false);el("Register").onclick=()=>show(true);
+el("Cancel").onclick=()=>box.close();box.onclose=()=>form.reset();
+box.oncancel=e=>{if(el("Submit").disabled)e.preventDefault()};
+async function send(path,data){
+ const r=await fetch("/api/account/"+path,{method:"POST",headers:{"Content-Type":"application/json","X-HM-Web":"1"},body:JSON.stringify(data)});
+ const out=await r.json();if(!r.ok)throw Error(out.error||"İşlem tamamlanamadı.");return out
+}
+form.onsubmit=async e=>{
+ e.preventDefault();if(el("Submit").disabled)return;
+ if(signup&&el("Pass").value!==el("Repeat").value){el("Error").textContent="Parolalar eşleşmiyor.";return}
+ el("Submit").disabled=el("Cancel").disabled=true;
+ try{await send(signup?"register":"login",{email:el("Email").value.trim(),password:el("Pass").value,kvkk:el("Accept").checked,terms:el("Terms").checked});changed()}
+ catch(err){el("Error").textContent=err.message}
+ finally{el("Submit").disabled=el("Cancel").disabled=false}
+};
+async function logout(){
+ try{await send("logout",{});changed()}
+ catch{el("User").textContent="Çıkış yapılamadı. Bağlantınızı kontrol edin."}
+}
+el("Logout").onclick=logout;
+async function me(initial){
+ try{const r=await fetch("/api/account/me");
+ if(r.status===401){if(user)reset();return}
+ if(!r.ok)return;const u=(await r.json()).user;
+ if(!initial&&u.id!==user?.id)return reset();render(u)}
+ catch{}
+}
+for(const ev of ["pointerdown","keydown","wheel"])window.addEventListener(ev,()=>{
+ if(!user)return;
+ if(Date.now()-last>=1800000){logout();return}
+ last=Date.now();if(last-pulse>60000){pulse=last;me(false)}
+},{passive:true});
+setInterval(()=>{if(user&&Date.now()-last>=1800000)logout()},10000);
+window.addEventListener("pageshow",e=>{if(e.persisted)reset()});
+me(true);
+})();
+</script>
+
 <main class="wrap">
 
 <section class="view on" id="v-home">
@@ -2126,12 +2416,14 @@ footer{border-top-color:var(--line);font-size:.72rem}
 
 <section class="view" id="v-takip">
   <div class="vh"><svg class="i"><use href="#i-list"/></svg><div><h2>Takip tablosu</h2><p>Hastalık ve kalıntı kayıtları</p></div><button class="ghost sp" onclick="speak('takip')"><svg class="i"><use href="#i-spk"/></svg>Sesli oku</button></div>
+  <p id="hmGuest" class="sub">Kişisel kayıtlarınızı görmek ve rapor indirmek için giriş yapın.</p>
+  <div id="hmRecords" hidden>
   <h3 class="sec" style="margin-top:6px">Göstergeler</h3>
   <div class="kpis" id="cards"></div>
   <div class="bar-act"><h3 class="sec">Kayıtlar</h3><a class="btn ghost" href="/api/report"><svg class="i"><use href="#i-dl"/></svg>Raporu indir</a></div>
   <details class="addbox" id="addbox"><summary><svg class="i"><use href="#i-plus"/></svg>Yeni kayıt ekle</summary><div class="in"><div class="grid2" id="form"></div><button class="pri" onclick="add()"><svg class="i"><use href="#i-check"/></svg>Kaydı ekle</button></div></details>
   <div class="recs" id="rows"></div>
-  <div class="empty" id="empty">Henüz kayıt yok. Yukarıdan ilk kaydı ekleyin.</div>
+  <div class="empty" id="empty">Henüz kayıt yok. Yukarıdan ilk kaydı ekleyin.</div></div>
 </section>
 
 
@@ -2164,7 +2456,7 @@ footer{border-top-color:var(--line);font-size:.72rem}
       <label class="fld"><span>İlçe</span><input id="cks_ilce"></label>
       <label class="fld"><span>Köy / mahalle</span><input id="cks_koy"></label>
     </div>
-    <p class="sub" style="margin:-6px 0 14px">Güvenliğiniz için T.C. kimlik numarası bu forma yazılmaz; müdürlükte beyan edin. Bilgiler yalnızca bu cihazın tarayıcısında saklanır.</p>
+    <p class="sub" style="margin:-6px 0 14px">Güvenliğiniz için T.C. kimlik numarası bu forma yazılmaz; müdürlükte beyan edin. Föy bu sekmede geçici tutulur. Hesap değişiminde veya oturum kapandığında temizlenir.</p>
   </div>
   <div id="cks_parsel" class="recs" style="margin-top:14px"></div>
   <div class="bar-act noprint"><span class="sub" id="cks_top"></span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="ghost" id="cks_add" type="button"><svg class="i"><use href="#i-plus"/></svg>Parsel ekle</button><button class="pri" onclick="print()" type="button"><svg class="i"><use href="#i-dl"/></svg>Föyü yazdır</button><button class="danger" id="cks_clr" type="button">Temizle</button></span></div>
@@ -2325,15 +2617,17 @@ function hasat(){const a=$("d1").value,n=parseInt($("d2").value);if(!a||isNaN(n)
   const d=new Date(a+"T12:00:00");d.setDate(d.getDate()+n);let m=rule("Hasat",["ok","Hesaplandı","En erken güvenli hasat günü: <b>"+d.toLocaleDateString("tr-TR",{day:"numeric",month:"long",year:"numeric",weekday:"long"})+"</b>"]);
   const p=$("d3").value;if(p)m+=`<div style="height:12px"></div>`+(new Date(p+"T12:00:00")<d?rule("Planınız",["bad","Erken","Düşündüğünüz hasat günü erken. Ürün kalıntı yüzünden geri dönebilir."]):rule("Planınız",["ok","Güvenli","Düşündüğünüz hasat günü güvenli."]));$("hres").innerHTML=m}
 const resCls=r=>!r?"":/uygun|temiz|güvenli/i.test(r)?"ok":/risk|yüksek|geri/i.test(r)?"bad":"warn";
-async function draw(){let d;try{d=await(await fetch("/api/state")).json()}catch(e){return}
+async function draw(){let d;try{const res=await fetch("/api/state");
+  if(!res.ok){$("hmRecords").hidden=true;$("hmGuest").hidden=false;$("rows").replaceChildren();$("cards").replaceChildren();return}
+  d=await res.json();$("hmRecords").hidden=false;$("hmGuest").hidden=true}catch(e){return}
   $("cards").innerHTML=CARDS.map(([k,l,n])=>`<div class="kpi"><label for="k_${k}">${l}</label><input id="k_${k}" placeholder="Değer girin" value="${esc(d.stats[k])}" onchange="saveStat('${k}',this.value)"><span class="sub">${n}</span></div>`).join("");
   $("rows").innerHTML=d.recs.map(r=>`<article class="rec"><div class="rec-h"><div><b>${esc(r.district)||"—"}</b><small>${esc(r.product)}</small></div>${r.residue?`<span class="pill ${resCls(r.residue)}">${esc(r.residue)}</span>`:""}</div><dl><div><dt>Baskın risk</dt><dd>${esc(r.risk)||"—"}</dd></div><div><dt>İlaç tavsiyesi</dt><dd>${esc(r.advice)||"—"}</dd></div></dl><button class="danger" onclick="del(${r.id})">Sil</button></article>`).join("");
   $("empty").style.display=d.recs.length?"none":"block"}
-async function saveStat(k,v){await post("/api/stat",{k,v});toast("Kaydedildi")}
-async function del(id){if(!confirm("Bu kaydı silmek istiyor musunuz?"))return;await post("/api/del",{id});draw();toast("Kayıt silindi")}
+async function saveStat(k,v){if(!(await post("/api/stat",{k,v})).ok)return toast("Kaydedilemedi. Oturumu kontrol edin.");toast("Kaydedildi")}
+async function del(id){if(!confirm("Bu kaydı silmek istiyor musunuz?"))return;if(!(await post("/api/del",{id})).ok)return toast("Kayıt silinemedi.");draw();toast("Kayıt silindi")}
 async function add(){const r={};F.forEach(([k])=>r[k]=$("f_"+k).value.trim());r.residue=$("f_residue").value;
   if(!r.district&&!r.product){toast("Önce ilçe veya ürün yazın");$("f_district").focus();return}
-  await post("/api/rec",r);F.forEach(([k])=>$("f_"+k).value="");$("addbox").open=false;draw();toast("Kayıt eklendi")}
+  if(!(await post("/api/rec",r)).ok)return toast("Kaydedilemedi. Oturumu kontrol edin.");F.forEach(([k])=>$("f_"+k).value="");$("addbox").open=false;draw();toast("Kayıt eklendi")}
 $("city").innerHTML=Object.keys(CITIES).map(k=>`<option>${k}</option>`).join("");$("city").onchange=()=>{coord=null;go()};
 $("form").innerHTML=F.map(([k,l,p])=>`<label class="fld"><span>${l}</span><input id="f_${k}" placeholder="${p}"></label>`).join("")+`<label class="fld"><span>Kalıntı durumu</span><select id="f_residue">${RES.map(x=>`<option>${x}</option>`).join("")}</select></label>`;
 $("src").innerHTML=SRC.map(([a,u,d])=>`<a href="${u}" target="_blank" rel="noopener"><span><b>${a}</b><small>${d}</small></span>${ic("ext")}</a>`).join("");
@@ -2490,7 +2784,7 @@ function kzS4(){const k=KZ.karne,r=KZ.iklim,d=KZ.doz,s=k.sonuc,t=KZ.tesh||{tur:"
 async function kzTakip(){const k=KZ.karne,s=k.sonuc,t=KZ.tesh||{tur:"—"};if(KZ.eklendi)return;KZ.eklendi=true;$("kz_tk").disabled=true;
   try{const r=await post("/api/rec",{district:KZ.iklim.ilce,product:KZ.k1.urunAd,risk:t.tur,advice:`${KZ.doz.ad||"İlaç"}: ${kzN(s.su_litre,1)} L su + ${kzN(s.ilac_ml,0)} ml (${k.id})`,residue:"Bekleme süresinde"});
     if(!r.ok)throw 0;toast("Takip tablosuna eklendi");draw()}
-  catch(e){KZ.eklendi=false;$("kz_tk").disabled=false;toast("Eklenemedi")}}
+  catch(e){KZ.eklendi=false;$("kz_tk").disabled=false;toast("Takip için giriş yapın ve tekrar deneyin.")}}
 let bgTry=0;
 async function bg(){try{const r=await(await fetch("/api/bg")).json();
   if(r.ok){document.documentElement.style.setProperty("--bgimg",`url(/bg.jpg?v=${r.v})`);$("credit").textContent=r.credit||"";return}}catch(e){}
@@ -2621,14 +2915,14 @@ sehir();
 </script>
 <script>
 (function(){
-var K="hm_cks";
+var K="hm_cks_session";
 var BEL=["Nüfus cüzdanı / T.C. kimlik kartı","Tapu kaydı (kendi arazisi için)","Kira sözleşmesi (kiralık arazi için)","Muvafakatname (ortak / aile arazisi için)","Ada ve parsel bilgileri","Bu yıl ekilecek ürünler ve dekar bilgisi","IBAN bilgisi (destek ödemeleri için)","Varsa hayvancılık işletme tescil bilgisi"];
 var MULK=["Tapu (kendi)","Kira","Muvafakat","Diğer"];
 function bos(){return {ada:"",alan:"",mulk:MULK[0],urun:""}}
 var S={belge:[],ad:"",ilce:"",koy:"",parsel:[bos()]};
-try{var o=JSON.parse(ls(K)||"null");if(o&&typeof o=="object"){S.belge=Array.isArray(o.belge)?o.belge:[];S.ad=String(o.ad||"");S.ilce=String(o.ilce||"");S.koy=String(o.koy||"");
+try{var o=JSON.parse(sessionStorage.getItem(K)||"null");if(o&&typeof o=="object"){S.belge=Array.isArray(o.belge)?o.belge:[];S.ad=String(o.ad||"");S.ilce=String(o.ilce||"");S.koy=String(o.koy||"");
   if(Array.isArray(o.parsel)&&o.parsel.length)S.parsel=o.parsel.slice(0,50).map(function(p){return {ada:String(p.ada||""),alan:String(p.alan||""),mulk:MULK.indexOf(p.mulk)>=0?p.mulk:MULK[0],urun:String(p.urun||"")}})}}catch(e){}
-function save(){ls(K,JSON.stringify(S))}
+function save(){try{sessionStorage.setItem(K,JSON.stringify(S))}catch{toast("Föy saklanamadı")}}
 function belge(){var n=BEL.filter(function(_,i){return S.belge[i]}).length;
   $("cks_pr").textContent=n+" / "+BEL.length;$("cks_bar").style.width=(n/BEL.length*100)+"%";
   $("cks_bel").innerHTML=BEL.map(function(b,i){return '<label class="kzchk"><input type="checkbox" data-i="'+i+'"'+(S.belge[i]?" checked":"")+'><span>'+esc(b)+'</span></label>'}).join("")}
@@ -3519,6 +3813,9 @@ class H(BaseHTTPRequestHandler):
         if isinstance(body, str): body = body.encode("utf-8")
         try:
             self.send_response(code); self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control","no-store")
+            self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("X-Frame-Options","DENY")
             self.send_header("Content-Length", str(len(body)))
             for k, v in (extra or {}).items(): self.send_header(k, v)
             self.end_headers(); self.wfile.write(body)
@@ -3533,7 +3830,24 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             self.close_connection = True
+    def local_request(self):
+        host=self.headers.get("Host","").lower()
+        origin=self.headers.get("Origin")
+        allowed={f"{name}:{self.server.server_port}" for name in ("localhost","127.0.0.1")}
+        if host not in allowed or (origin and origin != "http://"+host) or self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site"):
+            self.empty(403)
+            return False
+        return True
+
+    def owner(self):
+        u=_user_from_headers(self.headers)
+        if not u:
+            self.send(json.dumps({"error":"Giriş gerekli."}),code=401)
+            return None
+        return u["id"]
+
     def do_GET(self):
+        if not self.local_request(): return
         try:
             self._get()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
@@ -3543,6 +3857,9 @@ class H(BaseHTTPRequestHandler):
             except Exception: self.close_connection = True
     def _get(self):
         u = urlparse(self.path)
+        if u.path in ("/api/state","/api/report"):
+            uid=self.owner()
+            if not uid: return
         acc = account_route("GET", u.path, None, self.headers)
         if acc is not None:
             self.send(json.dumps(acc[1], ensure_ascii=False), code=acc[0]); return
@@ -3556,8 +3873,8 @@ class H(BaseHTTPRequestHandler):
             self.send(json.dumps(katalog(), ensure_ascii=False))
         elif u.path == "/api/state":
             with conn() as c:
-                stats = {r["k"]: r["v"] for r in c.execute("SELECT * FROM stats")}
-                recs = [dict(r) for r in c.execute("SELECT * FROM recs ORDER BY id DESC")]
+                stats = {r["k"]: r["v"] for r in c.execute("SELECT k,v FROM personal_stats WHERE user_id=?",(uid,))}
+                recs = [dict(r) for r in c.execute("SELECT id,district,product,risk,advice,residue FROM recs WHERE user_id=? ORDER BY id DESC",(uid,))]
             self.send(json.dumps({"stats": stats, "recs": recs}))
         elif u.path == "/api/bg":
             p = bg_path()
@@ -3619,12 +3936,13 @@ class H(BaseHTTPRequestHandler):
             o = io.StringIO(); w = csv.writer(o, delimiter=";")
             w.writerow(["İlçe/Havza", "Ürün", "Baskın Risk", "Bölgesel İlaç Tavsiyesi", "Hasat Kalıntı Durumu"])
             with conn() as c:
-                for r in c.execute("SELECT * FROM recs ORDER BY id"):
+                for r in c.execute("SELECT id,district,product,risk,advice,residue FROM recs WHERE user_id=? ORDER BY id",(uid,)):
                     w.writerow([r["district"], r["product"], r["risk"], r["advice"], r["residue"]])
             self.send("\ufeff" + o.getvalue(), "text/csv; charset=utf-8", {"Content-Disposition": "attachment; filename=toplu-uyum-raporu.csv"})
         else:
             self.send(PAGE_B, "text/html; charset=utf-8")
     def do_POST(self):
+        if not self.local_request(): return
         try:
             length = int(self.headers.get("Content-Length", 0))
             big = self.path.startswith(("/api/v1/", "/api/import/", "/api/disease/", "/api/ocr"))
@@ -3639,9 +3957,21 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     out, code = {"error": "Asistan şu an yanıt veremiyor."}, 503
                 self.send(json.dumps(out, ensure_ascii=False), code=code); return
-            acc = account_route("POST", self.path, b, self.headers)
+            acc = account_route("POST",self.path,b,self.headers,self.client_address[0])
             if acc is not None:
-                self.send(json.dumps(acc[1], ensure_ascii=False), code=acc[0]); return
+                status,data=acc
+                extra={}
+                if status==200 and self.path in ("/api/account/login","/api/account/register","/api/account/logout"):
+                    token=data.get("token","")
+                    if self.headers.get("Origin") or self.headers.get("X-HM-Web")=="1" or self.headers.get("Cookie"):
+                        data.pop("token",None)
+                        extra["Set-Cookie"]=f"{_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"+("" if token else "; Max-Age=0")
+                self.send(json.dumps(data,ensure_ascii=False),extra=extra,code=status)
+                return
+            if self.path in ("/api/stat","/api/rec","/api/del"):
+                uid=self.owner()
+                if not uid: return
+                if not isinstance(b,dict): self.empty(400); return
             v5 = v5_route("POST", self.path, None, b, self.headers)
             if v5 is not None:
                 self.send(json.dumps(v5[1], ensure_ascii=False), code=v5[0]); return
@@ -3655,16 +3985,17 @@ class H(BaseHTTPRequestHandler):
                 if self.path == "/api/stat":
                     if not isinstance(b.get("k"), str) or len(b["k"]) > 80:
                         self.empty(400); return
-                    c.execute("INSERT OR REPLACE INTO stats(k,v) VALUES(?,?)",
-                              (b["k"], str(b.get("v", ""))[:500]))
+                    c.execute("INSERT OR REPLACE INTO personal_stats(user_id,k,v) VALUES(?,?,?)",
+                              (uid,b["k"], str(b.get("v", ""))[:500]))
                 elif self.path == "/api/rec":
                     fields = [str(b.get(k, ""))[:500] for k in ("district","product","risk","advice","residue")]
                     if not fields[0] and not fields[1]:
                         self.empty(400); return
-                    c.execute("INSERT INTO recs(district,product,risk,advice,residue) VALUES(?,?,?,?,?)", fields)
+                    c.execute("INSERT INTO recs(user_id,district,product,risk,advice,residue) VALUES(?,?,?,?,?,?)", [uid]+fields)
                 elif self.path == "/api/del":
                     rid = int(b.get("id"))
-                    c.execute("DELETE FROM recs WHERE id=?", (rid,))
+                    if not c.execute("DELETE FROM recs WHERE id=? AND user_id=?", (rid,uid)).rowcount:
+                        self.empty(404); return
                 elif self.path == "/api/ocr":
                     # base64 image payload, no persistence
                     result=paddle_ocr_image(str(b.get("image_base64", "")))
